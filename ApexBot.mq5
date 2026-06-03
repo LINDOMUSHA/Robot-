@@ -16,8 +16,8 @@ input int ATR_Period = 14;
 input int ADX_Period = 14;
 input double MinRiskReward = 1.8;
 input int MaxPositions = 1;
-input int MagicNumber = 20260603;
-input bool    UseTrailing = true;
+input int MagicNumber = 20260603;            // Magic number: date format YYYYMMDD
+input bool UseTrailing = true;               // Enable adaptive trailing stop
 input double TrailingATRMultiplier = 1.3;
 input ENUM_TIMEFRAMES SignalTimeframe = PERIOD_H1;
 input ENUM_TIMEFRAMES TrendTimeframe = PERIOD_H4;
@@ -27,8 +27,29 @@ input ENUM_TIMEFRAMES TrendTimeframe = PERIOD_H4;
 //+------------------------------------------------------------------+
 int OnInit()
 {
+   // Validate input parameters
+   if(FastEMA >= SlowEMA)
+   {
+      Alert("Error: FastEMA must be less than SlowEMA");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   
+   if(MinRiskReward <= 1.0)
+   {
+      Alert("Error: MinRiskReward must be greater than 1.0");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   
+   if(RiskPercent <= 0.0 || RiskPercent > 10.0)
+   {
+      Alert("Error: RiskPercent must be between 0 and 10");
+      return(INIT_PARAMETERS_INCORRECT);
+   }
+   
    trade.SetExpertMagicNumber(MagicNumber);
    trade.SetDeviationInPoints(10);
+   trade.SetTypeFilling(ORDER_FILLING_FOK);
+   
    return(INIT_SUCCEEDED);
 }
 
@@ -52,7 +73,7 @@ void OnTick()
 
    ManagePositions();
 
-   if(PositionSelect(_Symbol) && CountOpenPositions() >= MaxPositions)
+   if(CountOpenPositions() >= MaxPositions)
       return;
 
    int signal = 0;
@@ -70,7 +91,13 @@ void OnTick()
 //+------------------------------------------------------------------+
 bool CheckSpread()
 {
-   double spread = (SymbolInfoDouble(_Symbol, SYMBOL_ASK) - SymbolInfoDouble(_Symbol, SYMBOL_BID)) / _Point;
+   double bid = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double ask = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   if(bid <= 0.0 || ask <= 0.0)
+      return(false);
+   
+   double spread = (ask - bid) / _Point;
    return(spread <= MaxSpread);
 }
 
@@ -104,13 +131,14 @@ bool GetTradeSignal(int &signal, double &stopLoss, double &takeProfit)
    double rsi = iRSI(_Symbol, SignalTimeframe, RSI_Period, PRICE_CLOSE, 1);
    double adx = iADX(_Symbol, SignalTimeframe, ADX_Period, PRICE_CLOSE, MODE_MAIN, 1);
    double atr = iATR(_Symbol, SignalTimeframe, ATR_Period, 1);
-   if(atr <= 0.0)
+   
+   if(atr <= 0.0 || fastEMA <= 0.0 || slowEMA <= 0.0 || rsi < 0.0 || adx < 0.0)
       return false;
 
    bool bullishTrend = fastEMA > slowEMA && fastEMA_prev > slowEMA_prev;
    bool bearishTrend = fastEMA < slowEMA && fastEMA_prev < slowEMA_prev;
    bool momentumBuy = rsi >= 50.0 && rsi <= 80.0;
-   bool momentumSell = rsi <= 50.0 && rsi >= 20.0;
+   bool momentumSell = rsi >= 20.0 && rsi <= 50.0;
    bool strongTrend = adx >= 18.0;
 
    if(!strongTrend)
@@ -143,12 +171,16 @@ void OpenPosition(int signal, double stopLossPoints, double takeProfitPoints)
    if(signal == 1)
    {
       price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      if(price <= 0.0)
+         return;
       sl = NormalizeDouble(price - stopLossPoints, _Digits);
       tp = NormalizeDouble(price + takeProfitPoints, _Digits);
    }
    else if(signal == -1)
    {
       price = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      if(price <= 0.0)
+         return;
       sl = NormalizeDouble(price + stopLossPoints, _Digits);
       tp = NormalizeDouble(price - takeProfitPoints, _Digits);
    }
@@ -158,10 +190,6 @@ void OpenPosition(int signal, double stopLossPoints, double takeProfitPoints)
    double lotSize = CalculateLotSize(stopLossPoints);
    if(lotSize <= 0.0)
       return;
-
-   trade.SetExpertMagicNumber(MagicNumber);
-   trade.SetDeviationInPoints(10);
-   trade.SetTypeFilling(ORDER_FILLING_FOK);
 
    if(signal == 1)
       trade.Buy(lotSize, _Symbol, price, sl, tp, "Apex Bot Long");
@@ -184,8 +212,8 @@ double CalculateLotSize(double stopLossPoints)
    if(!SymbolInfoDouble(_Symbol, SYMBOL_TRADE_CONTRACT_SIZE, contractSize))
       contractSize = 1.0;
 
-   double price = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
-   double valuePerPoint = tickValue / SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double tickSize = SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_SIZE);
+   double valuePerPoint = tickValue / tickSize;
    if(valuePerPoint <= 0.0 || stopLossPoints <= 0.0)
       return(0.0);
 
@@ -205,6 +233,15 @@ double CalculateLotSize(double stopLossPoints)
 //+------------------------------------------------------------------+
 void ManagePositions()
 {
+   if(!UseTrailing)
+      return;
+   
+   double atr = iATR(_Symbol, SignalTimeframe, ATR_Period, 1);
+   if(atr <= 0.0)
+      return;
+   
+   double trail = atr * TrailingATRMultiplier;
+
    for(int i = PositionsTotal() - 1; i >= 0; --i)
    {
       if(!PositionGetTicket(i))
@@ -216,13 +253,9 @@ void ManagePositions()
          continue;
 
       ulong ticket = PositionGetInteger(POSITION_TICKET);
-      double volume = PositionGetDouble(POSITION_VOLUME);
       int type = (int)PositionGetInteger(POSITION_TYPE);
-      double openPrice = PositionGetDouble(POSITION_PRICE_OPEN);
       double currentPrice = (type == POSITION_TYPE_BUY ? SymbolInfoDouble(_Symbol, SYMBOL_BID) : SymbolInfoDouble(_Symbol, SYMBOL_ASK));
       double openProfit = PositionGetDouble(POSITION_PROFIT);
-      double atr = iATR(_Symbol, SignalTimeframe, ATR_Period, 1);
-      double trail = atr * TrailingATRMultiplier;
       double newStop = 0.0;
 
       if(openProfit <= 0)
@@ -239,7 +272,7 @@ void ManagePositions()
       {
          newStop = NormalizeDouble(currentPrice + trail, _Digits);
          double currentSL = PositionGetDouble(POSITION_SL);
-         if(currentSL > newStop || currentSL == 0.0)
+         if(currentSL == 0.0 || currentSL > newStop)
             trade.PositionModify(ticket, newStop, PositionGetDouble(POSITION_TP));
       }
    }
